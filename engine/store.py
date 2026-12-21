@@ -285,7 +285,7 @@ def upsert(conn, t: dict) -> list[str]:
             "period_of_work=COALESCE(NULLIF(?,''), period_of_work), "
             "documents=COALESCE(NULLIF(?,''), documents), "
             "bid_validity=COALESCE(NULLIF(?,''), bid_validity), "
-            "bid_start=COALESCE(NULLIF(?,''), bid_start), "
+            "bid_start=COALESCE(NULLIF(?,''), bid_start), portal_id=COALESCE(NULLIF(?,''), portal_id), "
             "last_seen=?, last_hash=? WHERE tender_id=?",
             (t.get("title"), t.get("est_amount"), t.get("est_amount_raw"),
              t.get("closing_date"), t.get("opening_date"), t.get("emd"),
@@ -297,6 +297,7 @@ def upsert(conn, t: dict) -> list[str]:
              t.get("product_category"), t.get("sub_category"),
              t.get("period_of_work"), t.get("documents"),
              t.get("bid_validity"), t.get("bid_start"),
+             t.get("portal_id") or "",
              now, new_hash, t["tender_id"]),
         )
     else:
@@ -316,7 +317,7 @@ def upsert(conn, t: dict) -> list[str]:
             "period_of_work=COALESCE(NULLIF(?,''), period_of_work), "
             "documents=COALESCE(NULLIF(?,''), documents), "
             "bid_validity=COALESCE(NULLIF(?,''), bid_validity), "
-            "bid_start=COALESCE(NULLIF(?,''), bid_start), "
+            "bid_start=COALESCE(NULLIF(?,''), bid_start), portal_id=COALESCE(NULLIF(?,''), portal_id), "
             "location=COALESCE(NULLIF(?,''), location), "
             "pincode=COALESCE(NULLIF(?,''), pincode) "
             "WHERE tender_id=?",
@@ -325,6 +326,7 @@ def upsert(conn, t: dict) -> list[str]:
              t.get("product_category"), t.get("sub_category"),
              t.get("period_of_work"), t.get("documents"),
              t.get("bid_validity"), t.get("bid_start"),
+             t.get("portal_id") or "",
              t.get("location"), t.get("pincode"),
              t["tender_id"]))
 

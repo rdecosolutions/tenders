@@ -32,7 +32,6 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 from classify import DEPARTMENTS, classify, classify_department
-from scrape import scrape
 from store import connect, recent_events, upsert
 
 # Fields that only the detail page can fill. If we skip the detail fetch for
@@ -124,6 +123,8 @@ def run(headless: bool = True,
         if "INCOMPLETE" in msg or "reached the end" in msg:
             notes.append(msg)
 
+    from scrape import scrape        # dead path; needs Playwright
+
     for raw in scrape(headless=headless, max_pages=max_pages, window=window,
                       needs_detail=needs_detail, progress=say_and_keep,
                       reverse=True):
@@ -188,16 +189,19 @@ def _record_run(counts: dict) -> None:
         m = re.search(r"stopped after (\d+) pages \((\d+)% of (\d+) pages\)", note)
         if m:
             walked, total, complete = int(m.group(1)), int(m.group(3)), False
+    api_mode = counts.get("mode") == "api"
     row = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "mode": counts.get("mode") or "sweep",
         "scanned": counts.get("scanned", 0),
         "in_scope": counts.get("in_scope", 0),
         "detail_fetched": counts.get("detail_fetched", 0),
         "pages_walked": walked,
         "pages_total": total,
-        "complete": complete,
-        "coverage_pct": (round(100.0 * walked / total, 1)
-                         if walked and total else (100.0 if complete else None)),
+        "complete": None if api_mode else complete,
+        "coverage_pct": None if api_mode else (
+            round(100.0 * walked / total, 1)
+            if walked and total else (100.0 if complete else None)),
     }
     try:
         RUNS_NDJSON.parent.mkdir(parents=True, exist_ok=True)
@@ -285,14 +289,27 @@ def run_api(all_depts: bool = False, dry_run: bool = False,
     wanted: list[str] = []
     for t in feed["tenders"]:
         pid = t.get("id")
-        if pid and pid not in held:
-            wanted.append(pid)
+        if not pid or pid in held:
+            continue
+        # `held` only contains tenders we STORED, and we store only our five
+        # departments. Every other tender in the feed was therefore fetched,
+        # found out of scope, discarded -- and fetched again on the next
+        # poll, forever. Measured in production: fetched=12, in_scope=2 on
+        # every consecutive poll, i.e. ten wasted detail requests each time,
+        # which at this cadence is thousands a day against a portal we have
+        # promised to be gentle with. The cooldown below is the same one the
+        # corrigenda use; `seen` was already being written for these ids and
+        # simply never read.
+        if seen.get(pid, "") >= cooldown:
+            continue
+        wanted.append(pid)
     # A corrigendum is the clearest signal the rebuilt portal gives us that
     # something has changed. Its feed id belongs to a different id space
     # though, so it has to be resolved first -- see portal_api. Read once
     # per cooldown, and remember the reference number so the tender we get
     # back can be checked against the one we asked for.
     expect: dict[str, str] = {}
+    corr_for: dict[str, str] = {}
     for c in feed["corrigenda"]:
         cid = c.get("id")
         if not cid or seen.get(cid, "") >= cooldown:
@@ -303,7 +320,7 @@ def run_api(all_depts: bool = False, dry_run: bool = False,
         except PortalError as exc:
             say(f"corrigendum {cid[:10]} unresolved: {exc}")
             continue
-        seen[cid] = now.isoformat()        # cooldown the corrigendum itself
+        corr_for[work_id] = cid            # cooled down only once it lands
         if work_id:
             wanted.append(work_id)
             if ref:
@@ -320,10 +337,17 @@ def run_api(all_depts: bool = False, dry_run: bool = False,
     ordered = list(dict.fromkeys(wanted))
     say(f"fetching {len(ordered)} details")
 
+    stats: dict = {}
     for raw in fetch_rows(ordered, portal=portal, progress=say,
-                          expect=expect):
+                          expect=expect, stats=stats):
         counts["fetched"] += 1
         seen[raw["portal_id"]] = now.isoformat()
+        cid = corr_for.get(raw["portal_id"])
+        if cid:
+            # The corrigendum is only "handled" once its tender actually
+            # stored. Stamping the cooldown at resolution time meant a
+            # failed detail fetch silently hid the amendment for 12 hours.
+            seen[cid] = now.isoformat()
 
         dept = classify_department(raw.get("title", ""), raw.get("org", ""),
                                    raw.get("tender_id", ""))
@@ -343,17 +367,31 @@ def run_api(all_depts: bool = False, dry_run: bool = False,
             counts[ev] = counts.get(ev, 0) + 1
 
     conn.close()
+    counts["detail_failed"] = stats.get("failed", 0)
+    # Every detail fetch failing while the feed still parses is the shape of
+    # the next silent outage: feed_tenders stays at 10, nothing is stored,
+    # and without this the run reports "nothing new, that is normal".
+    if ordered and counts["fetched"] == 0:
+        raise PortalError(
+            f"all {len(ordered)} detail fetches failed — the tender-details "
+            "endpoint has changed or is refusing us")
     if not dry_run:
         _save_seen(seen)
+        # Deliberately NOT claiming page coverage. _record_run infers
+        # complete=True / coverage_pct=100 when no notes say otherwise, and
+        # those fields describe walking a paginated listing -- a thing this
+        # collector no longer does. Reporting a confident 100% for a measure
+        # that no longer applies is how "the one direct recall signal" ends
+        # up hardcoded green.
         _record_run({"scanned": counts["fetched"],
                      "in_scope": counts["in_scope"],
                      "detail_fetched": counts["fetched"],
-                     "notes": []})
+                     "notes": [], "mode": "api"})
     return counts
 
 
 def run_loop(minutes: int, interval: int, all_depts: bool = False,
-             verbose: bool = True) -> dict:
+             verbose: bool = True, dry_run: bool = False) -> dict:
     """
     Poll repeatedly inside ONE job, instead of relying on a frequent cron.
 
@@ -373,13 +411,29 @@ def run_loop(minutes: int, interval: int, all_depts: bool = False,
     """
     say = (lambda m: print(m, flush=True)) if verbose else (lambda m: None)
     deadline = time.monotonic() + minutes * 60
+    # Spread the refresh budget across the hour rather than every poll.
+    refresh_budget = max(1, minutes // 15)
+    refresh_every = (minutes * 60) / max(refresh_budget, 1)
+    last_refresh = -refresh_every
     totals = {"polls": 0, "fetched": 0, "in_scope": 0, "NEW": 0,
               "CORRIGENDUM": 0, "RETENDER": 0, "DATE_EXTENSION": 0,
               "CANCELLATION": 0, "empty_feeds": 0}
     while True:
         try:
-            c = run_api(all_depts=all_depts, verbose=False,
-                        refresh_count=REFRESH_PER_RUN)
+            # REFRESH_PER_RUN is an hourly budget, not a per-poll one. Spending
+            # it every poll would be ~45x the intended load, and because each
+            # refresh touches last_seen the "oldest first" query would just
+            # re-read the same few tenders all hour.
+            due = refresh_budget > 0 and (
+                time.monotonic() - last_refresh >= refresh_every)
+            # verbose stays ON: muting it threw away "detail failed",
+            # "MISMATCH discarded" and "corrigendum unresolved" in the only
+            # mode the workflow actually runs.
+            c = run_api(all_depts=all_depts, verbose=verbose, dry_run=dry_run,
+                        refresh_count=REFRESH_PER_RUN if due else 0)
+            if due:
+                last_refresh = time.monotonic()
+                refresh_budget -= 1
             totals["polls"] += 1
             if c["feed_tenders"] == 0:
                 totals["empty_feeds"] += 1
@@ -447,12 +501,21 @@ if __name__ == "__main__":
     else:
         if args.loop_minutes:
             result = run_loop(args.loop_minutes, args.interval,
-                              all_depts=args.all_depts)
+                              all_depts=args.all_depts,
+                              dry_run=args.dry_run)
             print("\nLoop complete:", result)
+            errors = result.get("errors", 0)
+            attempts = result["polls"] + errors
             if result["polls"] == 0 or result["polls"] == result["empty_feeds"]:
                 sys.exit("\nFAILED: every poll came back empty. The portal's "
                          "public API has changed or is unreachable. Probe it "
                          "with: python3 engine/portal_api.py --probe")
+            # A handful of failed polls is weather. Most of them failing is a
+            # broken hour that happens to contain one lucky success, and the
+            # gate above would have waved it through.
+            if attempts and errors > result["polls"]:
+                sys.exit(f"\nFAILED: {errors} of {attempts} polls errored. "
+                         "The portal is unreachable or refusing us.")
             raise SystemExit(0)
         result = run_api(all_depts=args.all_depts, dry_run=args.dry_run,
                          refresh_count=args.refresh)

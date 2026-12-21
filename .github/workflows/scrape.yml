@@ -51,11 +51,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The engine imports cleanly without Playwright now, but notify.py
+      # needs pywebpush and a missing dependency must never be discovered
+      # halfway through a run.
+      - name: Install dependencies
+        run: pip install --quiet pywebpush
+
       # Cheap, offline, and catches the phantom-alert class of bug before it
       # can flood a day's notifications.
       - name: Regression tests
         run: |
           python3 engine/test_no_phantoms.py
+          python3 engine/test_api_path.py
           python3 engine/store.py > /dev/null
           python3 engine/classify.py > /dev/null
 
@@ -68,21 +75,45 @@ jobs:
       # and not one tender was being collected.
       # Polls every 60s for 55 minutes, then hands over to the next hourly
       # run. Exits non-zero if every poll came back empty.
+      # `shell: bash` is load-bearing, not style. The default runner shell is
+      # `bash -e {0}` WITHOUT pipefail, so `cmd | tee` reports tee's status
+      # and a non-zero exit from the command is thrown away. Naming the shell
+      # gets `bash --noprofile --norc -eo pipefail {0}`. Without it the
+      # sys.exit below is swallowed and the job goes green having collected
+      # nothing -- a byte-for-byte rebuild of the 26-day silent failure this
+      # whole rewrite exists to prevent.
       - name: Poll the feed for the hour
+        shell: bash
         run: |
-          python3 engine/main.py --loop-minutes 55 --interval 60 \
+          python3 engine/main.py --loop-minutes 45 --interval 60 \
             | tee "$GITHUB_STEP_SUMMARY"
-
-      - name: Measure data quality
-        run: python3 engine/audit.py --write | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Write the data back out
         run: python3 engine/export.py --dump
         env:
           BUILD_ID: ${{ github.sha }}
 
+      # After the dump, not before: the audit reads the NDJSON, so running it
+      # first meant every report described the PREVIOUS hour and a phantom
+      # flood was only ever flagged an hour after it shipped.
+      - name: Measure data quality
+        shell: bash
+        run: python3 engine/audit.py --write | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Anchored on the assignment. An unanchored s/__BUILD__/sha/ also
+      # rewrote the sentinel on the next line -- `if (BUILD === '__BUILD__')
+      # return false` became a comparison of the sha with itself, always
+      # true, so the stale-page self-reload never fired in production and
+      # looked fine locally.
       - name: Stamp the build id into the page
-        run: sed -i "s/__BUILD__/${GITHUB_SHA}/" site/index.html
+        run: |
+          sed -i "s/const BUILD = '__BUILD__'/const BUILD = '${GITHUB_SHA}'/" \
+            site/index.html
+          grep -q "const BUILD = '${GITHUB_SHA}'" site/index.html
+          grep -q "BUILD === '__BUILD__'" site/index.html
+
+      - name: Check the page structure
+        run: python3 site/check_layout.py site/index.html
 
       - name: Commit if anything changed
         id: commit
@@ -90,19 +121,31 @@ jobs:
           git config user.name  "tn-tender-bot"
           git config user.email "actions@github.com"
           git add data/tenders.ndjson data/events.ndjson \
-                  data/runs.ndjson data/portal_seen.json
+                  data/runs.ndjson data/portal_seen.json site/archive.json
           if git diff --staged --quiet; then
             echo "Nothing new this poll."
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "Poll: $(date -u +'%Y-%m-%d %H:%M')"
-            git pull --rebase --autostash origin main || true
-            git push
+            # `git pull --rebase || true` could leave a half-finished rebase
+            # on a detached HEAD; the push then fatals and the hour's tenders
+            # are lost, because the feed will not show them again. Retry, and
+            # fail loudly if we genuinely cannot land it.
+            pushed=no
+            for attempt in 1 2 3; do
+              git fetch -q origin main
+              if git rebase --autostash origin/main && git push -q origin HEAD:main; then
+                pushed=yes; break
+              fi
+              git rebase --abort 2>/dev/null || true
+              sleep $((attempt * 10))
+            done
+            if [ "$pushed" != yes ]; then
+              echo "::error::could not push this hour's tenders"
+              exit 1
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Check the page structure
-        run: python3 site/check_layout.py site/index.html
 
       # Publishing happens here rather than letting deploy.yml react to the
       # commit: a push made with GITHUB_TOKEN does not trigger other
@@ -118,7 +161,7 @@ jobs:
       # matters. Only fire when something actually changed, or a poll every
       # twenty minutes would be a notification every twenty minutes.
       - name: Notify subscribed devices
-        if: always() && steps.commit.outputs.changed == 'true'
+        if: success() && steps.commit.outputs.changed == 'true'
         continue-on-error: true
         env:
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
@@ -131,7 +174,6 @@ jobs:
             echo "No notification channel configured yet - skipping."
             exit 0
           fi
-          pip install --quiet pywebpush
           printf '%s' "$VAPID_PRIVATE_KEY" > vapid_private_key.pem
-          python3 engine/notify.py || true
+          python3 engine/notify.py
           rm -f vapid_private_key.pem

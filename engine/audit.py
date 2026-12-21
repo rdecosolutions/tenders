@@ -47,6 +47,11 @@ SITE_QUALITY = ROOT / "site" / "quality.json"
 # it. Matches the threshold the contract-type filter already uses.
 USABLE_COVERAGE = 60.0
 
+# Below this many open tenders, a coverage or accuracy percentage is noise
+# wearing a percent sign: at n=5, "80% tagged" is four rows. Report the
+# sample instead of the ratio.
+MIN_SAMPLE = 30
+
 # An EMD more than this far from 1% of the published value means the 1%
 # rule did not apply to that tender.
 EMD_TOLERANCE_PCT = 3.0
@@ -111,7 +116,18 @@ def estimate_rule(tenders: list[dict]) -> dict:
     spec.loader.exec_module(exp)
 
     def off_by_more_than_tolerance(emd: float, value: float) -> bool:
-        return emd / value * 100.0 > EMD_TOLERANCE_PCT
+        """
+        Is EMD x 100 actually far from the published value?
+
+        The first version asked only "is the EMD more than 3% of the value",
+        which is one-sided: it never flagged an EMD far BELOW 1%, and that is
+        precisely where the rule understates a contract. Measured over the
+        15,736 ground-truth rows it reported 4.8% when the real figure is
+        17.7%, and the published-estimate error as 0.8% when it is ~14%. The
+        check written to stop this project publishing unmeasured claims was
+        itself publishing one, on the live page.
+        """
+        return abs(emd * 100.0 - value) / value * 100.0 > EMD_TOLERANCE_PCT
 
     both = wrong = 0            # the rule, applied blindly
     pub_total = pub_wrong = 0   # the rule as we actually gate it
@@ -155,7 +171,8 @@ def field_coverage(tenders: list[dict], now: datetime) -> dict:
         have = sum(1 for t in open_rows if (t.get(f) or "").strip())
         out[f] = {"pct": _pct(have, len(open_rows)),
                   "usable": _pct(have, len(open_rows)) >= USABLE_COVERAGE}
-    return {"open_tenders": len(open_rows), "fields": out}
+    return {"open_tenders": len(open_rows), "fields": out,
+            "insufficient_sample": len(open_rows) < MIN_SAMPLE}
 
 
 def classification(tenders: list[dict], now: datetime) -> dict:
@@ -181,6 +198,8 @@ def classification(tenders: list[dict], now: datetime) -> dict:
         except (json.JSONDecodeError, OSError):
             judged = None
     return {
+        "open_tenders": len(open_rows),
+        "insufficient_sample": len(open_rows) < MIN_SAMPLE,
         "department_coverage_pct": _pct(dept, len(open_rows)),
         "work_category_coverage_pct": _pct(work, len(open_rows)),
         "district_coverage_pct": _pct(dist, len(open_rows)),
@@ -249,8 +268,11 @@ def event_sanity(events: list[dict]) -> dict:
                      "corrigendum": c.get("CORRIGENDUM", 0),
                      "new": c.get("NEW", 0),
                      "corrigendum_share_pct": _pct(c.get("CORRIGENDUM", 0), total)})
-    shares = [r["corrigendum_share_pct"] for r in rows if r["total"] >= 20]
-    typical = round(statistics.median(shares), 1) if shares else None
+    # Baseline from the days BEFORE the one being judged. Including it meant
+    # a flood day became the only member of its own baseline: a 19,000-event
+    # corrigendum flood scored "typical 100%, no spike".
+    prior = [r["corrigendum_share_pct"] for r in rows[:-1] if r["total"] >= 3]
+    typical = round(statistics.median(prior), 1) if prior else None
     latest = rows[-1] if rows else None
     suspicious = bool(
         latest and typical is not None and latest["total"] >= 20
@@ -314,6 +336,15 @@ def recall_homepage(tenders: list[dict]) -> dict:
     if not SEEN_LINKS.exists():
         return {"available": False,
                 "why": "data/seen_links.json not present yet"}
+    # engine/latest.py was retired with the portal rebuild, so this file is
+    # frozen. Reporting a number computed from a stale snapshot as a live
+    # recall check is worse than reporting nothing.
+    age_days = (datetime.now(timezone.utc).timestamp()
+                - SEEN_LINKS.stat().st_mtime) / 86400.0
+    if age_days > 2:
+        return {"available": False,
+                "why": f"source retired with engine/latest.py; file is "
+                       f"{age_days:.0f} days old"}
     try:
         labels = json.loads(SEEN_LINKS.read_text())
     except (json.JSONDecodeError, OSError):
@@ -375,7 +406,11 @@ def freshness(tenders: list[dict]) -> dict:
     # publishes steadily on working days, so going a day without a single
     # new tender in any of five departments means something is wrong with
     # us, not with the state.
-    stalled = newest_age is not None and newest_age > 24
+    # Fails CLOSED. Every "I could not tell" path -- empty file, unparseable
+    # stamp, no rows -- used to collapse to "collecting normally", which is
+    # the one answer a staleness guard must never give when it does not
+    # know. A single row with a junk first_seen was enough to silence it.
+    stalled = newest_age is None or newest_age > 48
     return {
         "newest_tender_age_hours": newest_age,
         "last_seen_age_hours": age_hours(seen[-1]) if seen else None,
@@ -396,6 +431,20 @@ def sweep_completeness() -> dict:
     writes a row per run, so this reads a fact rather than inferring one.
     """
     runs = _load(RUNS_NDJSON)
+    # A row with no pages_total did not walk a listing, whatever its
+    # coverage_pct says. Rows written before the rewrite carry a synthesised
+    # 100.0 with pages_total None, so key off the pages, not the percentage.
+    if runs and runs[-1].get("pages_total") is None:
+        # There is no walkable listing any more, so there is no page coverage
+        # to report. Synthesising 100% here told the trust panel that
+        # statewide coverage was perfect at the exact moment it collapsed to
+        # ten feed slots with no backfill.
+        return {"available": False,
+                "why": "the rebuilt portal has no walkable listing, so page "
+                       "coverage is not measurable; discovery is the 10-slot "
+                       "feed and there is no backfill",
+                "last_poll_read": runs[-1].get("scanned"),
+                "last_poll_in_scope": runs[-1].get("in_scope")}
     if not runs:
         return {"available": False,
                 "why": "no runs recorded yet; the next nightly will write one"}
@@ -450,12 +499,22 @@ def summarise(q: dict) -> str:
              f"the time ({e['estimates_published']:,} checked).")
     c = q["classification"]
     acc = c.get("accuracy")
-    L.append(f"\n**Tagging** — department {c['department_coverage_pct']}%, "
-             f"work category {c['work_category_coverage_pct']}%, district "
-             f"{c['district_coverage_pct']}% of open tenders. "
-             + (f"Hand-judged accuracy {acc['correct_pct']}% "
-                f"(n={acc['n']}, {acc['judged_on']})."
-                if acc else "Accuracy not measured — coverage is not accuracy."))
+    if c.get("insufficient_sample"):
+        L.append(f"\n**Tagging** — {c['open_tenders']} open tenders is too "
+                 f"small a sample to quote tagging percentages about."
+                 + (f" Last hand-judged accuracy {acc['correct_pct']}% "
+                    f"(n={acc['n']}, {acc['judged_on']}), measured on the "
+                    f"old portal's data." if acc else ""))
+        _tagging_done = True
+    else:
+        _tagging_done = False
+    if not _tagging_done:
+        L.append(f"\n**Tagging** — department {c['department_coverage_pct']}%, "
+                 f"work category {c['work_category_coverage_pct']}%, district "
+                 f"{c['district_coverage_pct']}% of open tenders. "
+                 + (f"Hand-judged accuracy {acc['correct_pct']}% "
+                    f"(n={acc['n']}, {acc['judged_on']})."
+                    if acc else "Accuracy not measured — coverage is not accuracy."))
     b = q["benchmarks"]
     L.append(f"\n**Price comparisons** — {b['cells_with_enough_history']:,} of "
              f"{b['cells_total']:,} category/district pairs have enough "
@@ -463,12 +522,18 @@ def summarise(q: dict) -> str:
              f"{b['open_tenders_we_can_price_check_pct']}% of open tenders can "
              f"be price-checked. Built from published values only.")
     cov = q["coverage"]
-    weak = [f for f, v in cov["fields"].items() if not v["usable"]]
-    L.append(f"\n**Field coverage** across {cov['open_tenders']:,} open "
-             f"tenders — " + (", ".join(
-                 f"{f} {cov['fields'][f]['pct']}%" for f in weak)
-                 + " below the 60% a filter needs." if weak
-                 else "every watched field above 60%."))
+    if cov.get("insufficient_sample"):
+        L.append(f"\n**Field coverage** — only {cov['open_tenders']} open "
+                 f"tenders held, which is too few to quote a percentage "
+                 f"about. Discovery is rebuilding after the portal change.")
+        weak = []
+    else:
+        weak = [f for f, v in cov["fields"].items() if not v["usable"]]
+        L.append(f"\n**Field coverage** across {cov['open_tenders']:,} open "
+                 f"tenders — " + (", ".join(
+                     f"{f} {cov['fields'][f]['pct']}%" for f in weak)
+                     + " below the 60% a filter needs." if weak
+                     else "every watched field above 60%."))
     ev = q["events"]
     L.append(f"\n**Alerts** — typical corrigendum share "
              f"{ev['typical_corrigendum_share_pct']}%. "

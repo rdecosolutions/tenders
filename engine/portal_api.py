@@ -42,7 +42,7 @@ import time
 import urllib.error
 import urllib.request
 
-from scrape import find_district, split_org_chain
+from scrape import _money, find_district, split_org_chain
 
 ORIGIN = "https://tntenders.gov.in"
 BASE = f"{ORIGIN}/nggepnic_home_service"
@@ -118,6 +118,18 @@ class Portal:
                 except json.JSONDecodeError as exc:
                     raise PortalError(
                         f"{path} returned non-JSON: {body[:120]}") from exc
+            except urllib.error.HTTPError as exc:
+                # HTTPError subclasses URLError, so the catch below would
+                # have swallowed it and retried EVERY non-2xx three times.
+                # Retrying a 403 or 429 is exactly how being throttled turns
+                # into being banned, and this project only works for as long
+                # as the portal tolerates us.
+                if exc.code in (408, 429) or exc.code >= 500:
+                    last = exc
+                    time.sleep(self.throttle * 2 * attempt)
+                    continue
+                self._last_call = time.monotonic()
+                raise PortalError(f"{path} returned HTTP {exc.code}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last = exc
                 time.sleep(self.throttle * 2 * attempt)
@@ -171,6 +183,21 @@ class Portal:
 
 # --------------------------------------------------------------- mapping
 
+def _cash(raw) -> str:
+    """
+    Normalise a money field the way the HTML scraper did.
+
+    Two separate hazards. The API returns the literal string "NA" when a
+    value is not published, and _money() maps that to "" -- without it the
+    card renders "\u20b9NA" and, worse, suppresses the EMD-derived estimate
+    that exists to cover exactly those tenders. And these fields are not
+    reliably typed: _money() itself calls .replace() on its argument, so a
+    numeric one raises AttributeError, which inside store._parse_amount
+    becomes a TypeError that aborts the whole poll. Coerce, then clean.
+    """
+    return _money("" if raw is None else str(raw))
+
+
 def _docs(detail_other: dict) -> str:
     """Documents as "name|KB;name|KB", the shape store.py already holds."""
     out, seen = [], set()
@@ -208,6 +235,16 @@ def to_row(detail: dict, portal_id: str) -> dict:
     """
     td = detail.get("tenderDetails") or {}
     other = detail.get("tenderOtherInfo") or {}
+    # A reply carrying tenderDetails but no tenderOtherInfo used to yield a
+    # perfectly plausible row with blank value, EMD, fee and closing date --
+    # and store.upsert writes those unconditionally, so one degraded response
+    # WIPED a good tender, fired a CORRIGENDUM saying the value and deadline
+    # had been withdrawn, then fired another restoring them on the next poll.
+    # At a poll a minute that is a push notification a minute. Refuse it.
+    if td and not other:
+        raise PortalError(
+            f"detail for {td.get('tenderId') or '?'} had no tenderOtherInfo "
+            "— refusing to overwrite a stored tender with blanks")
     basic = other.get("tenderBasicDetails") or {}
     work = other.get("tenderWorkItemDetails") or {}
     dates = other.get("tenderCriticalDates") or {}
@@ -240,9 +277,17 @@ def to_row(detail: dict, portal_id: str) -> dict:
         "bid_validity": str(work.get("bidValidity") or ""),
         "location": work.get("location") or "",
         "pincode": str(work.get("pincode") or ""),
-        "est_amount_raw": work.get("tenderValue") or "",
-        "emd": emd.get("emdAmount") or "",
-        "tender_fee": fee.get("totalTenderFee") or fee.get("tenderFee") or "",
+        # Through _money(), exactly as the HTML scraper did. The API hands
+        # back the literal string "NA" for an unpublished value, and without
+        # this it reaches the card as a truthy string and renders "\u20b9NA"
+        # -- which also suppresses the EMD-derived estimate that exists to
+        # cover precisely those tenders. _money() also coerces: these fields
+        # are not reliably typed, and a numeric one raises TypeError inside
+        # store._parse_amount and aborts the whole poll mid-hour.
+        "est_amount_raw": _cash(work.get("tenderValue")),
+        "emd": _cash(emd.get("emdAmount")),
+        "tender_fee": _cash(fee.get("totalTenderFee")
+                            or fee.get("tenderFee")),
         "eligibility": work.get("preQualDetails") or "",
         "published_date": dates.get("publishDate") or "",
         "bid_start": dates.get("bidSubStartDate") or "",
@@ -256,13 +301,18 @@ def to_row(detail: dict, portal_id: str) -> dict:
         "doc_link": ORIGIN,
         "apply_link": ORIGIN,
         "_detail_fetched": True,
-        "_raw": f"{title} | {description} | {chain}",
+        # The scraper also fed product/sub category and location to the
+        # classifier; dropping them here quietly lowered work-tag recall.
+        "_raw": " | ".join(x for x in (
+            title, description, chain, work.get("productCategory"),
+            work.get("productSubCategory"), work.get("location")) if x),
     }
 
 
 # ------------------------------------------------------------ the sweep
 
-def fetch_rows(ids, portal=None, progress=None, expect=None):
+def fetch_rows(ids, portal=None, progress=None, expect=None,
+                stats=None):
     """
     Yield a row for each portal id given, skipping any that fail.
 
@@ -295,8 +345,12 @@ def fetch_rows(ids, portal=None, progress=None, expect=None):
                 f"portal returned {row['ref_number']!r} — discarded")
             continue
         done += 1
+        if stats is not None:
+            stats.setdefault("succeeded", set()).add(pid)
         yield row
     say(f"details fetched: {done} ok, {failed} failed")
+    if stats is not None:
+        stats["ok"], stats["failed"] = done, failed
 
 
 if __name__ == "__main__":

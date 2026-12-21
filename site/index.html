@@ -425,10 +425,15 @@ async function loadArchive(){
       t.work_list = (t.work_categories||'').split(',').filter(Boolean);
       t._d = parseDate(t.closing_date);
       t._p = parseDate(t.published_date);
-      t._closed = !!(t._d && t._d < now);
+      // No closing date means we never learned one -- a listing stub left by
+    // the retired scraper. Counting it as open kept six dateless rows at the
+    // top of the list forever, with no deadline shown, filling the filter
+    // counts and taking three of the eight shortlist slots.
+    t._closed = !t._d || t._d < now;
       DB.byId[t.tender_id] = t;
     });
     DB.tenders = DB.tenders.concat(a.tenders || []);
+    BENCH = null;      // rebuild benchmarks over the larger set
   } catch (_) {
     archiveLoaded = false;   // let a later tick retry
   }
@@ -675,11 +680,11 @@ function tenderCard(t){
                    (kind ? '<span class="dockind">' + kind + '</span>' : '') +
                    '<span class="docsz">' + size + '</span></span>';
           }).join('') +
-          '<p class="dochint">We cannot link straight to these. The portal\'s ' +
-          'download page carries no tender number \u2014 it only serves ' +
-          'whatever tender your own session is on \u2014 and it asks for a ' +
-          'captcha. Use <b>Copy ID &amp; find on portal</b> below, then open ' +
-          '<b>Tender Documents</b> on the tender\'s page.</p>' +
+          '<p class="dochint">We cannot link straight to these. The portal ' +
+          'serves a document only to a session already viewing that tender, ' +
+          'and it asks for a captcha. Use <b>Copy ID &amp; find on portal</b> ' +
+          'below, search the ID there, then open <b>Tender Documents</b> on ' +
+          'the tender\'s page.</p>' +
           '</dd></div>' : '') +
       (t.eligibility ? '<div style="grid-column:1/-1"><dt>Who can bid</dt><dd>' +
         esc(t.eligibility) + '</dd></div>' : '') +
@@ -691,10 +696,11 @@ function tenderCard(t){
       '<button class="copyid" data-id="' + esc(t.tender_id) + '">Copy ID</button>' +
       '<button class="share" data-id="' + esc(t.tender_id) + '">Share</button>' +
     '</div>' +
-    '<p class="hint">The portal has no direct link to a single tender, so ' +
-      'this copies the ID and opens its <b>Active Tenders</b> search. ' +
-      'Paste into the <b>Tender ID</b> box, type the captcha, press ' +
-      '<b>Search</b>.</p>' +
+    '<p class="hint">The portal has no shareable link to a single tender, ' +
+      'so this copies the ID and opens the portal. Go to <b>Quick Access ' +
+      '\u2192 Active Tenders</b>, paste the ID into <b>Tender ID</b>, type ' +
+      'the captcha and press <b>Search</b>. (The portal was rebuilt in ' +
+      'December 2026; its menus moved.)</p>' +
   '</article>';
 }
 
@@ -948,6 +954,12 @@ function pricePosition(t){
   });
   if (!best) return null;
   const pct = Math.round((v - best.m) / best.m * 100);
+  // One cell can hold both 3-lakh village works and 37-crore state schemes.
+  // Comparing across those populations put "+21027% above typical" on a card
+  // and then used that number to ORDER "Worth a look today". Past a few
+  // hundred percent this is not a price signal, it is two different kinds of
+  // work sharing a bucket.
+  if (Math.abs(pct) > 300) return null;
   const label = pct >= 40 ? 'well above typical'
               : pct >= 15 ? 'above typical'
               : pct <= -40 ? 'well below typical'
@@ -1512,11 +1524,17 @@ function renderDash(){
       q.push(['Estimated values', er.published_error_pct + '% wrong',
         'checked against ' + (er.ground_truth_rows||0).toLocaleString() +
         ' tenders that publish both a value and a deposit']);
-    q.push(['Department tagging', (cl.department_coverage_pct||0) + '% tagged',
+    if (cl.insufficient_sample)
+      q.push(['Tagging accuracy', 'sample too small',
+        (cl.open_tenders||0) + ' open tenders held \u2014 a percentage would be '
+        + 'noise. Last hand-judged ' + (cl.accuracy ? cl.accuracy.correct_pct
+        + '% on ' + cl.accuracy.n + ' sampled, on the old portal' : 'not measured')]);
+    else q.push(['Department tagging', (cl.department_coverage_pct||0) + '% tagged',
       cl.accuracy ? 'hand-judged ' + cl.accuracy.correct_pct + '% correct on ' +
         cl.accuracy.n + ' sampled' : 'coverage only \u2014 accuracy not yet measured']);
-    q.push(['Work category', (cl.work_category_coverage_pct||0) + '% tagged',
-      'district ' + (cl.district_coverage_pct||0) + '% tagged']);
+    if (!cl.insufficient_sample)
+      q.push(['Work category', (cl.work_category_coverage_pct||0) + '% tagged',
+        'district ' + (cl.district_coverage_pct||0) + '% tagged']);
     if (bm.open_tenders_we_can_price_check_pct != null)
       q.push(['Price comparisons', bm.open_tenders_we_can_price_check_pct +
         '% of open tenders', 'built from published values only, never our own estimates']);
@@ -1525,6 +1543,14 @@ function renderDash(){
         sw.last_run.coverage_pct + '% of pages' : 'recorded'),
         sw.incomplete_in_last_14 ? sw.incomplete_in_last_14 +
           ' of the last 14 runs stopped early' : 'no early stops in 14 runs']);
+    else if (sw.why)
+      q.push(['Statewide coverage', 'not measurable', sw.why]);
+    if (Q.freshness)
+      q.push(['Is data still arriving?',
+        Q.freshness.stalled ? 'CHECK THIS' : 'yes',
+        Q.freshness.verdict + (Q.freshness.newest_tender_age_hours != null
+          ? ' \u2014 newest is ' + Q.freshness.newest_tender_age_hours + 'h old'
+          : '')]);
     if (lg.gap_rate_pct != null)
       q.push(['Possible gaps', lg.gap_rate_pct + '% of packages',
         'missing at least one lot \u2014 some close outside our 14-day window']);
@@ -1671,7 +1697,10 @@ async function boot(){
     t.work_list = (t.work_categories||'').split(',').filter(Boolean);
     t._d = parseDate(t.closing_date);
     t._p = parseDate(t.published_date);
-    t._closed = !!(t._d && t._d < now);
+    // Same rule as loadArchive at :432 -- it exists in two places, so both
+    // must agree. A tender with no closing date is one we never learned a
+    // deadline for, not one that is open forever.
+    t._closed = !t._d || t._d < now;
   });
   DB = d;
   DB.byId = Object.fromEntries(d.tenders.map(t => [t.tender_id, t]));
@@ -1688,8 +1717,11 @@ async function boot(){
   const since = lastVisit
     ? new Date(lastVisit).toLocaleDateString(undefined,
         {day:'numeric', month:'short'}) : '';
-  $('hdr').innerHTML = d.tenders.length.toLocaleString() + ' tenders \u00b7 ' +
-    uniq(d.tenders,'district').length + ' districts \u00b7 updated ' +
+  // Count what is BIDDABLE. "3,881 tenders" was the first line a visitor
+  // read on a day when five were open; the rest had closed.
+  const openNow = d.tenders.filter(t => !t._closed);
+  $('hdr').innerHTML = openNow.length.toLocaleString() + ' open \u00b7 ' +
+    uniq(openNow,'district').length + ' districts \u00b7 updated ' +
     (d.generated_at||'').slice(0,10) +
     (freshCount ? ' \u00b7 <b style="color:var(--new)">' + freshCount +
       ' new since ' + esc(since) + '</b>' : '');
@@ -1783,8 +1815,10 @@ function setView(v){
   // wrong screen, because effectively it is.
   window.scrollTo(0, 0);
 }
-const PORTAL_SEARCH =
-  'https://tntenders.gov.in/nicgep/app?page=FrontEndLatestActiveTenders&service=page';
+// The portal was rebuilt in Dec 2026 as a single-page app. The old
+// /nicgep/app?page=FrontEnd... routes are dead -- they answer "your session
+// has expired" -- so this now opens the new site's home page.
+const PORTAL_SEARCH = 'https://tntenders.gov.in/';
 
 function copyText(text){
   if (navigator.clipboard) return navigator.clipboard.writeText(text).catch(()=>{});

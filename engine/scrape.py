@@ -44,8 +44,13 @@ import time
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from playwright.sync_api import TimeoutError as PWTimeout
-from playwright.sync_api import sync_playwright
+# Imported lazily inside scrape(). portal_api.py imports find_district and
+# split_org_chain from this module, and main.py imports it at all, so a
+# top-level Playwright import made the whole engine unrunnable anywhere
+# Playwright is not installed -- which is every CI runner, since the browser
+# step was removed with the HTML sweep. It passed locally only because this
+# laptop happens to have Playwright from the old scraper.
+PWTimeout = Exception    # rebound to the real one inside scrape()
 
 PORTAL = "https://tntenders.gov.in/nicgep/app"
 LIST_URL = f"{PORTAL}?page=FrontEndListTendersbyDate&service=page"
@@ -637,6 +642,9 @@ def scrape(
                   Pass None to skip detail fetching entirely (fast, but the
                   money fields stay empty).
     """
+    from playwright.sync_api import TimeoutError as PWTimeout  # noqa: F811
+    from playwright.sync_api import sync_playwright
+
     say = progress or (lambda _m: None)
 
     with sync_playwright() as p:
