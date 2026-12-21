@@ -25,7 +25,12 @@ on:
     # our own publication history). A drifting 20-minute cron would have
     # quietly collected a fraction of the state -- the same silent partial
     # collection as the old truncated sweep, reached by a different road.
-    - cron: "4 * * * *"
+    # :37, not :04. GitHub queues every repository's scheduled jobs, and
+    # the minutes around the top of the hour are by far the most contended
+    # -- runs there are delayed heavily or skipped outright. The 17:04 slot
+    # was simply never served. An odd minute mid-hour is markedly more
+    # reliable, and nothing here needs to start on the hour.
+    - cron: "37 * * * *"
   workflow_dispatch:
 
 # Two polls must never run together: they would race each other committing
