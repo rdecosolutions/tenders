@@ -17,9 +17,10 @@ never HRNC). Source: the Proposed Flow doc, captured in
 `docs/TN_Tender_App_Build_Spec.docx`.
 
 ## Current state of the code  (Phase 1 + 2 done, 09-Sep-2026)
-- `engine/scrape.py` — REWRITTEN against the live portal. Walks the
-  CAPTCHA-free "Tenders by Closing Date / within 14 days" listing statewide
-  and opens detail pages on demand. Working on real data.
+- `engine/portal_api.py` — the live collector. Reads the portal's public
+  JSON API (see below). No browser, no Playwright.
+- `engine/scrape.py` — DEAD since the Dec-2026 rebuild. Kept for reference
+  and for `split_org_chain` / `find_district`, which portal_api imports.
 - `engine/classify.py` — dept + work-category tagging. Tuned on 311 real
   tenders: department 100%, work-category 87%. Working.
 - `engine/store.py` — SQLite history + 5 event types. Two real bugs fixed
@@ -28,21 +29,47 @@ never HRNC). Source: the Proposed Flow doc, captured in
   gating and the five-department filter. Working.
 - `*.py.orig` files are the pre-live-fix originals, kept for reference.
 
-## The portal fights back: CAPTCHA (important)
-As of Sep 2026 tntenders.gov.in puts a CAPTCHA on nearly every browse
-route — Active Tenders, Tenders by Location, by Organisation, Advanced
-Search, Corrigendum, Cancelled/Retendered, and "Closing by Date".
-**We do not solve CAPTCHAs.** Three routes are still open and that is what
-the scraper uses:
-  - Tenders by Closing Date → Closing Today / within 7 days / within 14 days
-  - every individual tender detail page
-The 14-day tab carries the whole state, every department: roughly 500
-pages / ~5,000 tenders, of which ~45% belong to our five departments. (An
-earlier note said 47 pages — that came from a sweep that stalled early and
-was wrong.) A first backfill takes 2-3 hours; a daily run is ~30 min,
-because detail pages are fetched only for new or changed tenders.
-Consequence to remember: a tender enters view when its closing date comes
-within 14 days, not when it is published.
+## The portal was rebuilt — Dec 2026 (read this first)
+tntenders.gov.in is now a **single-page app with a JSON API**. The old
+server-rendered URLs are gone: `FrontEndListTendersbyDate` answers "Your
+session in the client area has expired". **Every listing route now demands
+a CAPTCHA** — Tenders by Closing Date, Active Tenders, all of them. We do
+not solve CAPTCHAs, so `engine/scrape.py` (the Playwright HTML sweep) is
+DEAD. It is kept only for reference; nothing calls it.
+
+Two routes are still public with no CAPTCHA and the engine uses only those:
+  - `POST /nggepnic_home_service/home/get-home-page-active-tenders` (body
+    the literal `1`) — the homepage feed: 10 newest tenders + 10 newest
+    corrigenda.
+  - `POST /nggepnic_home_service/home/tender-details` with
+    `{"workItemId": "<id>"}` — one tender in full.
+Both need a `JSESSIONID`, which `GET /home/getToken` gives anyone. No
+login, no browser: plain HTTP. See `engine/portal_api.py`.
+
+**The corrigendum feed uses a DIFFERENT id space.** Its `id` is not a
+workItemId. Passing it to `tender-details` does not error — it silently
+returns an unrelated tender (four checked, all came back as July 2023
+tenders). Resolve it first through
+`POST /home/corrigendum-view-details` with
+`{"encryptedValue": id, "stringValue": corrigendumType}`, which returns the
+real tender and its reference number. `fetch_rows(expect=...)` then checks
+the reference matches what we asked for and discards it if not.
+
+**What this costs us: DISCOVERY.** The old sweep could walk the whole
+state (~5,000 open tenders) because the 14-day listing was open. It is not
+any more. The feed shows ten at a time, so the engine cannot enumerate what
+exists — it can only watch and accumulate forward. That is why polling runs
+every 20 minutes: anything published while we are not looking is pushed off
+the ten slots and never seen. **There is no backfill.** The database grows
+from the day the new collector started.
+
+## A run that collects nothing must FAIL
+From 25-Nov to 21-Dec-2026 the engine collected nothing and **26
+consecutive runs reported success**, because `main.py` printed a warning on
+an empty sweep and exited 0. Kim found out when the app showed 1 open
+tender. `run_api()` now exits non-zero when the feed returns no tenders,
+and `audit.py` reports a `freshness` check that shouts when no new tender
+has arrived in 24 hours. Never soften either one.
 
 ## Two real bugs that were fixed (do not reintroduce)
 1. `store.py` used Python's `hash()` for change detection. String hashing

@@ -344,6 +344,47 @@ def recall_homepage(tenders: list[dict]) -> dict:
                     "unmatched is an upper bound on misses, not a miss count"}
 
 
+def freshness(tenders: list[dict]) -> dict:
+    """
+    When did we last actually learn something new?
+
+    This is the check whose absence cost twenty-six days. The audit measured
+    whether the data was ACCURATE and never whether it was ARRIVING, so when
+    the portal was rebuilt and the scraper stopped collecting, every run
+    still reported healthy numbers about an increasingly stale database.
+
+    Accuracy of nothing is not a quality to be proud of.
+    """
+    seen = sorted((t.get("last_seen") or "") for t in tenders if t.get("last_seen"))
+    firsts = sorted((t.get("first_seen") or "") for t in tenders if t.get("first_seen"))
+    now = datetime.now(timezone.utc)
+
+    def age_hours(stamp: str):
+        if not stamp:
+            return None
+        try:
+            d = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return round((now - d).total_seconds() / 3600.0, 1)
+
+    newest_age = age_hours(firsts[-1]) if firsts else None
+    # The feed carries ten of the newest tenders statewide and Tamil Nadu
+    # publishes steadily on working days, so going a day without a single
+    # new tender in any of five departments means something is wrong with
+    # us, not with the state.
+    stalled = newest_age is not None and newest_age > 24
+    return {
+        "newest_tender_age_hours": newest_age,
+        "last_seen_age_hours": age_hours(seen[-1]) if seen else None,
+        "stalled": stalled,
+        "verdict": ("NOTHING NEW IN OVER 24 HOURS — the collector is "
+                    "probably broken" if stalled else "collecting normally"),
+    }
+
+
 def sweep_completeness() -> dict:
     """
     Recall signal 3, and the only direct one: did the sweep walk the whole
@@ -394,6 +435,7 @@ def run() -> dict:
         "recall_lot_gaps": recall_lot_gaps(tenders),
         "recall_homepage": recall_homepage(tenders),
         "sweep": sweep_completeness(),
+        "freshness": freshness(tenders),
     }
 
 
@@ -438,6 +480,11 @@ def summarise(q: dict) -> str:
              f"missing at least one lot; {g['lots_missing']:,} lots in total. "
              f"Some are legitimately outside the 14-day window, so watch the "
              f"trend rather than the level.")
+    fr = q["freshness"]
+    L.append(f"\n**Is data still arriving?** — newest tender is "
+             f"{fr['newest_tender_age_hours']}h old. "
+             + ("\u26a0\ufe0f **" + fr["verdict"] + "**" if fr["stalled"]
+                else "Collecting normally."))
     sw = q["sweep"]
     if sw.get("available"):
         lr = sw["last_run"]

@@ -1,28 +1,40 @@
-name: Nightly scrape
+name: Poll the portal
 
-# 02:30 IST = 21:00 UTC the previous day. GitHub cron is always UTC.
-# Note: scheduled runs on GitHub are best-effort and can start late when
-# their infrastructure is busy; that is fine for a once-a-day job.
+# The portal was rebuilt in December 2026 and the statewide listing the old
+# nightly sweep walked now sits behind a captcha. What is left open is the
+# homepage feed, which shows the ten most recent tenders and the ten most
+# recent corrigenda. See engine/portal_api.py.
+#
+# So the shape of this job changed. It is no longer one long sweep a night;
+# it is a short poll, often. The feed holds ten slots, so anything published
+# while we are not looking is pushed off it and gone -- polling frequently
+# is not an optimisation here, it is the only way the engine sees the state
+# at all.
+#
+# Each poll is one small JSON call plus a bounded number of detail reads, so
+# a whole day costs far less than a single old sweep of ~500 rendered pages.
+# No browser is needed any more.
 on:
   schedule:
-    - cron: "0 21 * * *"
-  workflow_dispatch:          # lets you run it by hand from the Actions tab
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
 
-# Never let two scrapes overlap - two runs would hit the portal at once and
-# race each other committing the data files.
+# Two polls must never run together: they would race each other committing
+# the data files. Never cancel one in flight -- a cancelled poll loses the
+# tenders it had already read, and the feed will not show them again.
 concurrency:
-  group: scrape
+  group: poll
   cancel-in-progress: false
 
 permissions:
-  contents: write             # to commit the refreshed data
-  pages: write                # to publish the site
+  contents: write
+  pages: write
   id-token: write
 
 jobs:
-  scrape:
+  poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 330      # a first backfill can take ~3h; normal runs ~30m
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -30,13 +42,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Playwright and Chromium
-        run: |
-          pip install --quiet playwright
-          playwright install --with-deps chromium
-
-      # Cheap, offline, and catches the phantom-alert class of bug before
-      # it can flood a night's notifications.
+      # Cheap, offline, and catches the phantom-alert class of bug before it
+      # can flood a day's notifications.
       - name: Regression tests
         run: |
           python3 engine/test_no_phantoms.py
@@ -46,19 +53,14 @@ jobs:
       - name: Rebuild the database from the committed data
         run: python3 engine/export.py --restore
 
-      - name: Scrape
+      # Exits non-zero when the feed returns nothing, which is the whole
+      # point: the previous version printed a warning and exited 0, and
+      # twenty-six nightly runs reported success while the portal had moved
+      # and not one tender was being collected.
+      - name: Poll
         run: python3 engine/main.py | tee "$GITHUB_STEP_SUMMARY"
 
-      # When the scrape fails, say WHY somewhere readable without signing
-      # in. The job log requires admin rights; the run summary does not.
-      - name: Diagnose a failed scrape
-        if: failure()
-        run: python3 engine/diagnose.py >> "$GITHUB_STEP_SUMMARY"
-
-      # Measure our own derived numbers against the ground truth we hold,
-      # and publish the result. A claim nobody checks is how almost every
-      # bug in this project started.
-      - name: Audit data quality
+      - name: Measure data quality
         run: python3 engine/audit.py --write | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Write the data back out
@@ -66,26 +68,32 @@ jobs:
         env:
           BUILD_ID: ${{ github.sha }}
 
-      # Stamp the same id into the page, so it can tell whether the copy a
-      # browser is holding matches what was published.
       - name: Stamp the build id into the page
         run: sed -i "s/__BUILD__/${GITHUB_SHA}/" site/index.html
 
       - name: Commit if anything changed
+        id: commit
         run: |
           git config user.name  "tn-tender-bot"
           git config user.email "actions@github.com"
-          git add data/tenders.ndjson data/events.ndjson data/runs.ndjson
+          git add data/tenders.ndjson data/events.ndjson \
+                  data/runs.ndjson data/portal_seen.json
           if git diff --staged --quiet; then
-            echo "No change tonight - nothing to commit."
+            echo "Nothing new this poll."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
-            git commit -m "Nightly scrape: $(date -u +%Y-%m-%d)"
+            git commit -m "Poll: $(date -u +'%Y-%m-%d %H:%M')"
+            git pull --rebase --autostash origin main || true
             git push
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check the page structure
         run: python3 site/check_layout.py site/index.html
 
+      # Publishing happens here rather than letting deploy.yml react to the
+      # commit: a push made with GITHUB_TOKEN does not trigger other
+      # workflows, by design, so nothing would ever pick it up.
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
@@ -94,10 +102,10 @@ jobs:
 
       # Notifications run LAST and can never fail the job: by this point the
       # data is committed and the site is published, which is the part that
-      # matters. A push service having a bad night must not look like a
-      # broken scrape.
+      # matters. Only fire when something actually changed, or a poll every
+      # twenty minutes would be a notification every twenty minutes.
       - name: Notify subscribed devices
-        if: always()
+        if: always() && steps.commit.outputs.changed == 'true'
         continue-on-error: true
         env:
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
@@ -111,9 +119,6 @@ jobs:
             exit 0
           fi
           pip install --quiet pywebpush
-          # The signing key only ever exists on disk inside this run.
           printf '%s' "$VAPID_PRIVATE_KEY" > vapid_private_key.pem
           python3 engine/notify.py || true
           rm -f vapid_private_key.pem
-        # notify.py writes its outcome to the run summary, so a missing
-        # notification can be diagnosed without admin access to the log.

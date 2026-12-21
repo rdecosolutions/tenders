@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS tenders (
     documents       TEXT,          -- "name|KB;name|KB" from the detail page
     bid_validity    TEXT,          -- days the EMD stays locked up
     bid_start       TEXT,          -- when submission opens
+    portal_id       TEXT,          -- opaque id the rebuilt portal uses
     work_description TEXT,         -- detail-page description; the classifier
                                    -- needs it, and without storing it a later
                                    -- re-tag can only see the title
@@ -116,7 +117,10 @@ def _migrate(conn) -> None:
                 "work_description", "tender_category", "tender_type",
                 "tenderer_class", "product_category", "sub_category",
                 "period_of_work", "documents", "bid_validity",
-                "bid_start"):
+                # The rebuilt portal identifies a tender by an opaque token
+                # rather than a URL. It is stable across sessions, and it is
+                # the only way to re-read a tender, so it is stored.
+                "bid_start", "portal_id"):
         if col not in have:
             conn.execute(f"ALTER TABLE tenders ADD COLUMN {col} TEXT")
     conn.commit()

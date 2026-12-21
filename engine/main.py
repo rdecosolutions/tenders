@@ -206,6 +206,151 @@ def _record_run(counts: dict) -> None:
         pass            # never let bookkeeping fail a scrape
 
 
+# --------------------------------------------------------------------------
+# The portal was rebuilt in December 2026 and the statewide listing the old
+# run() walked is now behind a captcha. See engine/portal_api.py. What is
+# left is a ten-slot homepage feed, so the engine changed shape: instead of
+# sweeping the state once a night, it watches the feed often and accumulates.
+# --------------------------------------------------------------------------
+
+# How many stored open tenders to re-read per run, so a date change or a
+# cancellation on something we already hold is noticed even if it never
+# appears in the corrigendum feed. Each one is a request; at a run every
+# 15 minutes, 8 a run is ~770 a day on top of the feed polls.
+REFRESH_PER_RUN = 8
+
+# A corrigendum id stays in the feed long after we have read it. Re-reading
+# it every 15 minutes would be ~960 pointless requests a day, so each id is
+# left alone for this long once fetched.
+CORRIGENDUM_COOLDOWN_HOURS = 12
+
+SEEN_PATH = pathlib.Path(__file__).resolve().parent.parent / "data" / "portal_seen.json"
+
+
+def _load_seen() -> dict:
+    try:
+        return json.loads(SEEN_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_seen(seen: dict) -> None:
+    # Keep it from growing without bound: ids older than a month cannot
+    # still be in a feed of the ten most recent anything.
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    trimmed = {k: v for k, v in seen.items() if v >= cutoff}
+    try:
+        SEEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SEEN_PATH.write_text(json.dumps(trimmed, indent=0, sort_keys=True),
+                             encoding="utf-8")
+    except OSError:
+        pass
+
+
+def run_api(all_depts: bool = False, dry_run: bool = False,
+            verbose: bool = True, refresh_count: int = REFRESH_PER_RUN) -> dict:
+    """
+    One poll of the public feed: read what is new, re-read what may have
+    changed, store it.
+
+    Returns counts. `fetched` being zero is a failure, not a quiet night --
+    the feed always carries ten tenders, so zero means we could not read the
+    portal at all. main() exits non-zero on it. The old runner printed a
+    warning instead, and that is precisely how twenty-six nightly runs went
+    green while the scraper was dead.
+    """
+    from portal_api import Portal, PortalError, fetch_rows
+
+    say = (lambda m: print(f"  {m}", file=sys.stderr)) if verbose else (lambda m: None)
+    conn = connect()
+    counts = {"feed_tenders": 0, "feed_corrigenda": 0, "fetched": 0,
+              "in_scope": 0, "skipped": 0, "NEW": 0, "CORRIGENDUM": 0,
+              "RETENDER": 0, "DATE_EXTENSION": 0, "CANCELLATION": 0}
+
+    held = {r["portal_id"] for r in
+            conn.execute("SELECT portal_id FROM tenders WHERE portal_id<>''")
+            if r["portal_id"]}
+    seen = _load_seen()
+    now = datetime.now(timezone.utc)
+    cooldown = (now - timedelta(hours=CORRIGENDUM_COOLDOWN_HOURS)).isoformat()
+
+    portal = Portal()
+    feed = portal.feed()
+    counts["feed_tenders"] = len(feed["tenders"])
+    counts["feed_corrigenda"] = len(feed["corrigenda"])
+    say(f"feed: {counts['feed_tenders']} tenders, "
+        f"{counts['feed_corrigenda']} corrigenda")
+
+    wanted: list[str] = []
+    for t in feed["tenders"]:
+        pid = t.get("id")
+        if pid and pid not in held:
+            wanted.append(pid)
+    # A corrigendum is the clearest signal the rebuilt portal gives us that
+    # something has changed. Its feed id belongs to a different id space
+    # though, so it has to be resolved first -- see portal_api. Read once
+    # per cooldown, and remember the reference number so the tender we get
+    # back can be checked against the one we asked for.
+    expect: dict[str, str] = {}
+    for c in feed["corrigenda"]:
+        cid = c.get("id")
+        if not cid or seen.get(cid, "") >= cooldown:
+            continue
+        try:
+            work_id, ref = portal.corrigendum_work_item(
+                cid, c.get("corrigendumType") or "")
+        except PortalError as exc:
+            say(f"corrigendum {cid[:10]} unresolved: {exc}")
+            continue
+        seen[cid] = now.isoformat()        # cooldown the corrigendum itself
+        if work_id:
+            wanted.append(work_id)
+            if ref:
+                expect[work_id] = ref
+
+    # Keep what we already hold from going stale. Oldest-seen first.
+    if refresh_count:
+        rows = conn.execute(
+            "SELECT portal_id FROM tenders "
+            "WHERE portal_id<>'' AND status<>'cancelled' "
+            "ORDER BY last_seen ASC LIMIT ?", (refresh_count,))
+        wanted += [r["portal_id"] for r in rows if r["portal_id"]]
+
+    ordered = list(dict.fromkeys(wanted))
+    say(f"fetching {len(ordered)} details")
+
+    for raw in fetch_rows(ordered, portal=portal, progress=say,
+                          expect=expect):
+        counts["fetched"] += 1
+        seen[raw["portal_id"]] = now.isoformat()
+
+        dept = classify_department(raw.get("title", ""), raw.get("org", ""),
+                                   raw.get("tender_id", ""))
+        if not (all_depts or dept in DEPARTMENTS):
+            counts["skipped"] += 1
+            continue
+        counts["in_scope"] += 1
+
+        tags = classify(raw.get("title", ""), raw.get("org", ""),
+                        raw.get("_raw", ""), raw.get("tender_id", ""))
+        raw["department"] = tags["department"]
+        raw["work_categories"] = tags["work_categories"]
+
+        if dry_run:
+            continue
+        for ev in upsert(conn, raw):
+            counts[ev] = counts.get(ev, 0) + 1
+
+    conn.close()
+    if not dry_run:
+        _save_seen(seen)
+        _record_run({"scanned": counts["fetched"],
+                     "in_scope": counts["in_scope"],
+                     "detail_fetched": counts["fetched"],
+                     "notes": []})
+    return counts
+
+
 def show_alerts(since_hours: int) -> None:
     conn = connect()
     since = (datetime.now(timezone.utc) -
@@ -239,16 +384,26 @@ if __name__ == "__main__":
                     help="skip detail pages (fast; money fields stay empty)")
     ap.add_argument("--dry-run", action="store_true",
                     help="scrape and classify but write nothing")
+    ap.add_argument("--refresh", type=int, default=REFRESH_PER_RUN,
+                    help="how many stored tenders to re-read this run")
     args = ap.parse_args()
 
     if args.since_hours is not None:
         show_alerts(args.since_hours)
     else:
-        result = run(headless=not args.show, district_filter=args.district,
-                     window=args.window, max_pages=args.max_pages,
-                     all_depts=args.all_depts, fetch_detail=not args.no_detail,
-                     dry_run=args.dry_run)
+        result = run_api(all_depts=args.all_depts, dry_run=args.dry_run,
+                         refresh_count=args.refresh)
         print("\nRun complete:", result)
-        if result["scanned"] == 0:
-            print("\n0 scanned — the portal layout may have changed. "
-                  "Run: python3 engine/scrape.py --probe")
+
+        # A run that read nothing is a FAILURE, and must look like one.
+        # The old code printed this warning and exited 0, so twenty-six
+        # consecutive nightly runs reported success while the portal had
+        # changed under us and not one tender was being collected. Nobody
+        # was told until the app had been empty for a month.
+        if result["feed_tenders"] == 0:
+            sys.exit("\nFAILED: the feed returned no tenders at all. The "
+                     "portal's public API has changed or is unreachable. "
+                     "Probe it with: python3 engine/portal_api.py --probe")
+        if result["fetched"] == 0 and result["feed_tenders"] > 0:
+            print("\nNothing new this run — the feed held only tenders we "
+                  "already have. That is normal between publications.")
