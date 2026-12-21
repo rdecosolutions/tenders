@@ -11,12 +11,21 @@ name: Poll the portal
 # is not an optimisation here, it is the only way the engine sees the state
 # at all.
 #
-# Each poll is one small JSON call plus a bounded number of detail reads, so
-# a whole day costs far less than a single old sweep of ~500 rendered pages.
-# No browser is needed any more.
+# Each poll is one small JSON call plus a bounded number of detail reads.
+# At a poll a minute that is ~1,300 feed calls a day plus a detail read per
+# tender the state publishes -- lighter in bytes than the old nightly sweep
+# of ~500 rendered pages and ~500 rendered detail pages, and throttled in
+# portal_api.py. No browser is needed any more.
 on:
   schedule:
-    - cron: "*/20 * * * *"
+    # Hourly, and each run polls for ~55 minutes from inside the job. A
+    # frequent cron cannot do this work: GitHub's scheduled runs drift by
+    # minutes to tens of minutes under load, and the feed's ten slots refill
+    # every ~9 minutes on a normal day and every ~3 at peak (measured from
+    # our own publication history). A drifting 20-minute cron would have
+    # quietly collected a fraction of the state -- the same silent partial
+    # collection as the old truncated sweep, reached by a different road.
+    - cron: "4 * * * *"
   workflow_dispatch:
 
 # Two polls must never run together: they would race each other committing
@@ -34,7 +43,7 @@ permissions:
 jobs:
   poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
@@ -57,8 +66,12 @@ jobs:
       # point: the previous version printed a warning and exited 0, and
       # twenty-six nightly runs reported success while the portal had moved
       # and not one tender was being collected.
-      - name: Poll
-        run: python3 engine/main.py | tee "$GITHUB_STEP_SUMMARY"
+      # Polls every 60s for 55 minutes, then hands over to the next hourly
+      # run. Exits non-zero if every poll came back empty.
+      - name: Poll the feed for the hour
+        run: |
+          python3 engine/main.py --loop-minutes 55 --interval 60 \
+            | tee "$GITHUB_STEP_SUMMARY"
 
       - name: Measure data quality
         run: python3 engine/audit.py --write | tee -a "$GITHUB_STEP_SUMMARY"

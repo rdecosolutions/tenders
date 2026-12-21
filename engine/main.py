@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 import pathlib
 import re
 import sys
@@ -351,6 +352,55 @@ def run_api(all_depts: bool = False, dry_run: bool = False,
     return counts
 
 
+def run_loop(minutes: int, interval: int, all_depts: bool = False,
+             verbose: bool = True) -> dict:
+    """
+    Poll repeatedly inside ONE job, instead of relying on a frequent cron.
+
+    The feed holds ten slots. Measured against our own publication history --
+    median 245 tenders a day across five departments, which is roughly 45%
+    of the state, so ~545 statewide, concentrated in about eight working
+    hours -- those ten slots refill every ~9 minutes on a normal day and
+    every ~3 at peak. A tender that lands and is pushed off before we look
+    is gone: there is no listing left to find it in.
+
+    So a 20-minute cron would have quietly missed most of the state, which
+    is the same silent-partial-collection failure as the old truncated
+    sweep, just arriving by a different road. Polling every minute inside an
+    hourly job keeps us comfortably inside even the peak refill rate, and
+    avoids GitHub's scheduled-run jitter, which is minutes to tens of
+    minutes and would eat a tight cron anyway.
+    """
+    say = (lambda m: print(m, flush=True)) if verbose else (lambda m: None)
+    deadline = time.monotonic() + minutes * 60
+    totals = {"polls": 0, "fetched": 0, "in_scope": 0, "NEW": 0,
+              "CORRIGENDUM": 0, "RETENDER": 0, "DATE_EXTENSION": 0,
+              "CANCELLATION": 0, "empty_feeds": 0}
+    while True:
+        try:
+            c = run_api(all_depts=all_depts, verbose=False,
+                        refresh_count=REFRESH_PER_RUN)
+            totals["polls"] += 1
+            if c["feed_tenders"] == 0:
+                totals["empty_feeds"] += 1
+            for k in ("fetched", "in_scope", "NEW", "CORRIGENDUM",
+                      "RETENDER", "DATE_EXTENSION", "CANCELLATION"):
+                totals[k] += c.get(k, 0)
+            if c["in_scope"]:
+                say(f"  poll {totals['polls']}: +{c['in_scope']} in scope "
+                    f"({c['NEW']} new, {c['CORRIGENDUM']} corrigendum)")
+        except Exception as exc:                       # noqa: BLE001
+            # One bad poll must not end the hour -- the next one is a minute
+            # away and the feed will still be there.
+            say(f"  poll failed: {exc}")
+            totals.setdefault("errors", 0)
+            totals["errors"] += 1
+        if time.monotonic() + interval >= deadline:
+            break
+        time.sleep(interval)
+    return totals
+
+
 def show_alerts(since_hours: int) -> None:
     conn = connect()
     since = (datetime.now(timezone.utc) -
@@ -386,11 +436,24 @@ if __name__ == "__main__":
                     help="scrape and classify but write nothing")
     ap.add_argument("--refresh", type=int, default=REFRESH_PER_RUN,
                     help="how many stored tenders to re-read this run")
+    ap.add_argument("--loop-minutes", type=int, default=0,
+                    help="keep polling for this many minutes in one run")
+    ap.add_argument("--interval", type=int, default=60,
+                    help="seconds between polls in loop mode")
     args = ap.parse_args()
 
     if args.since_hours is not None:
         show_alerts(args.since_hours)
     else:
+        if args.loop_minutes:
+            result = run_loop(args.loop_minutes, args.interval,
+                              all_depts=args.all_depts)
+            print("\nLoop complete:", result)
+            if result["polls"] == 0 or result["polls"] == result["empty_feeds"]:
+                sys.exit("\nFAILED: every poll came back empty. The portal's "
+                         "public API has changed or is unreachable. Probe it "
+                         "with: python3 engine/portal_api.py --probe")
+            raise SystemExit(0)
         result = run_api(all_depts=args.all_depts, dry_run=args.dry_run,
                          refresh_count=args.refresh)
         print("\nRun complete:", result)
